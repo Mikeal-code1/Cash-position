@@ -88,10 +88,52 @@ export async function importStatement(formData: FormData) {
     .from("periods").select("id").eq("cadence", acct!.cadence)
     .eq("start_date", parsed.startDate).eq("end_date", parsed.endDate).maybeSingle();
 
+  // Multi-week NGN statements (e.g. year-to-date statements for a new account):
+  // place them into the NGN week that contains the statement's end date,
+  // provided the statement covers that week's start. The week's opening is the
+  // bank balance at the week's start (statement opening + movements before it),
+  // and only that week's transactions are loaded, so the closing still equals
+  // the bank's stated closing. Statements matching a week exactly, or starting
+  // a new week, are unaffected.
+  let fitWeek: { id: string; start_date: string; end_date: string; label: string } | null = null;
+  if (!existing && acct!.cadence === "weekly") {
+    const { data: containing } = await sb
+      .from("periods").select("id, start_date, end_date, label").eq("cadence", "weekly")
+      .lte("start_date", parsed.endDate).gte("end_date", parsed.endDate)
+      .gte("start_date", parsed.startDate)
+      .order("start_date", { ascending: false }).limit(1).maybeSingle();
+    if (containing) {
+      fitWeek = containing as any;
+    } else {
+      // Guard: a statement that starts before the latest NGN week and runs past
+      // it would otherwise create a long period that becomes the default view
+      // with other accounts at zero. Ask for the covering week first instead.
+      const { data: latest } = await sb
+        .from("periods").select("start_date, end_date, label").eq("cadence", "weekly")
+        .order("end_date", { ascending: false }).order("start_date", { ascending: false })
+        .limit(1).maybeSingle();
+      if (latest && parsed.startDate < (latest as any).start_date && parsed.endDate > (latest as any).end_date) {
+        await failImport(sb, filename, fileSize,
+          `This statement runs ${parsed.startDate} to ${parsed.endDate}, past your latest NGN week (${(latest as any).label}). Import a weekly statement for the week covering ${parsed.endDate} first, then upload this one again — it will be placed into that week.`,
+          accountId);
+      }
+    }
+  }
+  let openingForPeriod = parsed.openingBalance;
+  let txnsToLoad = parsed.transactions;
+  if (fitWeek) {
+    const before = parsed.transactions.filter((t) => t.date < fitWeek!.start_date);
+    const netBefore = before.reduce((sum, t) => sum + (t.direction === "inflow" ? t.amount : -t.amount), 0);
+    openingForPeriod = Math.round((parsed.openingBalance + netBefore + Number.EPSILON) * 100) / 100;
+    txnsToLoad = parsed.transactions.filter((t) => t.date >= fitWeek!.start_date);
+  }
+
   let periodId: string;
   let createdNewPeriod = false;
   if (existing) {
     periodId = existing.id;
+  } else if (fitWeek) {
+    periodId = fitWeek.id;
   } else {
     createdNewPeriod = true;
     const { data: priorPeriod } = await sb
@@ -137,7 +179,7 @@ export async function importStatement(formData: FormData) {
 
   // Upsert this account's opening to bank-true value
   await sb.from("balances").upsert(
-    { account_id: accountId, period_id: periodId, opening: parsed.openingBalance },
+    { account_id: accountId, period_id: periodId, opening: openingForPeriod },
     { onConflict: "account_id,period_id" },
   );
 
@@ -150,8 +192,8 @@ export async function importStatement(formData: FormData) {
   await unmatchTransactionsForAccountPeriod(sb, accountId, periodId);
   await sb.from("transactions").delete().eq("account_id", accountId).eq("period_id", periodId);
 
-  if (parsed.transactions.length) {
-    const rows = parsed.transactions.map((t) => ({
+  if (txnsToLoad.length) {
+    const rows = txnsToLoad.map((t) => ({
       account_id: accountId, period_id: periodId,
       txn_date: t.date, description: t.description,
       amount: t.amount, currency: acct!.currency,
@@ -171,9 +213,14 @@ export async function importStatement(formData: FormData) {
   await matchRequestsForAccount(sb, accountId);
 
   // Audit log
+  const fitNote = fitWeek
+    ? `Statement ${parsed.startDate} to ${parsed.endDate} placed into week ${fitWeek.label}: opening ${openingForPeriod.toFixed(2)} as at ${fitWeek.start_date}, ${txnsToLoad.length} of ${parsed.transactions.length} transactions in the week.`
+    : null;
   const notes = createdNewPeriod
     ? `Created new period ${periodLabel(parsed.startDate, parsed.endDate)}.`
-    : (priorCount && priorCount > 0 ? `Replaced ${priorCount} existing transactions for ${acct!.label}.` : null);
+    : fitNote
+      ? fitNote + (priorCount && priorCount > 0 ? ` Replaced ${priorCount} existing transactions.` : "")
+      : (priorCount && priorCount > 0 ? `Replaced ${priorCount} existing transactions for ${acct!.label}.` : null);
   await sb.from("import_runs").insert({
     kind: "bank_statement",
     original_filename: filename,
@@ -194,8 +241,8 @@ export async function importStatement(formData: FormData) {
   // default latest-per-account view so all accounts stay visible together.
   const dest = acct!.cadence === "weekly" ? `/ngn?wk=${periodId}&` : "/foreign?";
   redirect(
-    `${dest}imported=${encodeURIComponent(acct!.label)}&count=${parsed.transactions.length}${
+    `${dest}imported=${encodeURIComponent(acct!.label)}&count=${txnsToLoad.length}${
       createdNewPeriod ? "&new=1" : ""
-    }`,
+    }${fitWeek ? `&fitted=${encodeURIComponent(fitWeek.label)}&fitopen=${openingForPeriod.toFixed(2)}` : ""}`,
   );
 }

@@ -53,6 +53,7 @@ const ENTITY_NAME: Record<string, string> = {
 export const ENTITY_SHORT: Record<string, string> = {
   "HBO Personal": "HBO", Metis: "Metis", Duval: "Duval", Harvard: "Harvard",
   "Nimbel Shaw": "Nimbel", "Vernon Quest": "Vernon", Porterbell: "Porterbell",
+  "Metis Arts Impact Foundation": "Metis Arts", "The Haven Beach House": "Haven",
 };
 
 export type DashParams = {

@@ -148,7 +148,9 @@ export function ResultBanners({ sp }: { sp: Record<string, string | undefined> }
   const out: React.ReactNode[] = [];
   if (sp.imported) out.push(
     <Banner key="imp" kind="success" title={`Imported ${decodeURIComponent(sp.imported)} — ${parseInt(sp.count || "0", 10)} transactions loaded.`}
-      hint={sp.new === "1" ? "A new period was created for the statement's date range and is now selected." : undefined} />);
+      hint={sp.new === "1" ? "A new period was created for the statement's date range and is now selected."
+        : sp.fitted ? `The statement covered more than one week, so it was placed into ${decodeURIComponent(sp.fitted)}, with an opening balance of ₦${Number(sp.fitopen || 0).toLocaleString("en-US", { minimumFractionDigits: 2 })} as at the start of that week.`
+        : undefined} />);
   if (sp.pr_inserted) out.push(
     <Banner key="pr" kind="success"
       title={`Payment requests imported — ${sp.pr_inserted} new, ${sp.pr_duped || 0} duplicates skipped, ${sp.pr_matched || 0} matched to bank transactions.`}
