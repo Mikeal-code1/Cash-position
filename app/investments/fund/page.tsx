@@ -1,7 +1,7 @@
 import { supabaseServer } from "@/lib/supabaseServer";
 import { summarise, series, priceAt, sortRates, type FundHolding, type FundRate, type FundWithdrawal } from "@/lib/fundEngine";
 import { f2, compact } from "@/lib/format";
-import { addFundRate, removeFundRate, addFundWithdrawal, removeFundWithdrawal } from "./actions";
+import { addFundRate, editBaseRate, removeFundRate, addFundWithdrawal, removeFundWithdrawal } from "./actions";
 import { WithdrawForm } from "./WithdrawForm";
 
 export const dynamic = "force-dynamic";
@@ -10,7 +10,7 @@ const MON = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct
 const dF = (iso: string) => { const [y, m, d] = iso.split("-"); return `${parseInt(d, 10)} ${MON[parseInt(m, 10) - 1]} ${y}`; };
 const N = (n: number) => "₦" + f2(n);
 
-export default async function FundPage({ searchParams }: { searchParams: { h?: string; fund_ok?: string; fund_error?: string } }) {
+export default async function FundPage({ searchParams }: { searchParams: { h?: string; edit?: string; fund_ok?: string; fund_error?: string } }) {
   let sb;
   try { sb = supabaseServer(); } catch (e: any) { return <div className="banner"><strong>{e.message}</strong></div>; }
 
@@ -44,6 +44,30 @@ export default async function FundPage({ searchParams }: { searchParams: { h?: s
   const projectTo = `${today.slice(0, 4)}-12-31`;
   const pts = series(holding, rates, wds, today, projectTo);
   const closed = s.units <= 0;
+  const unitsKnown = hr.units_confirmed !== false;   // false = value-only holding until the unit count is confirmed
+  const editingBase = searchParams.edit === "base";
+  const hq = `?h=${encodeURIComponent(hr.id)}`;
+
+  // ---- holding selector: value today for every holding ----
+  let cards: { id: string; name: string; holder: string | null; value: number; rate: number | null; placeholder: boolean; currency: string }[] = [];
+  if (holdings.length > 1) {
+    const ids = holdings.map((x) => x.id);
+    const [{ data: allR }, { data: allW }] = await Promise.all([
+      sb.from("fund_rates").select("holding_id, effective_date, annual_rate, note").in("holding_id", ids),
+      sb.from("fund_withdrawals").select("holding_id, withdrawal_date, units").in("holding_id", ids),
+    ]);
+    cards = holdings.map((x) => {
+      const rr = (allR || []).filter((r: any) => r.holding_id === x.id);
+      const rs: FundRate[] = rr.map((r: any) => ({ effectiveDate: r.effective_date, annualRate: Number(r.annual_rate) }));
+      const ws: FundWithdrawal[] = (allW || []).filter((w: any) => w.holding_id === x.id).map((w: any) => ({ date: w.withdrawal_date, units: Number(w.units) }));
+      const sx = summarise({ startDate: x.start_date, startValue: Number(x.start_value), startUnits: Number(x.start_units) }, rs, ws, today);
+      const base = [...rr].sort((a: any, b: any) => (a.effective_date < b.effective_date ? -1 : 1))[0];
+      return { id: x.id, name: x.name, holder: x.holder, currency: x.currency || "NGN",
+        value: today < x.start_date ? 0 : sx.value, rate: sx.currentRate ? sx.currentRate.annualRate : null,
+        placeholder: rr.length === 1 && String(base?.note || "").startsWith("Placeholder") };
+    });
+  }
+  const ngnTotal = cards.filter((c) => c.currency === "NGN").reduce((t, c) => t + c.value, 0);
 
   // ---- chart geometry (server-rendered SVG) ----
   const W = 900, X0 = 80, X1 = 884, Y0 = 20, Y1 = 236;
@@ -65,7 +89,36 @@ export default async function FundPage({ searchParams }: { searchParams: { h?: s
     <div className="fund">
       {searchParams.fund_error ? <div className="banner" role="alert"><strong>Not saved</strong><ul><li>{searchParams.fund_error}</li></ul></div> : null}
       {searchParams.fund_ok === "rate" ? <div className="banner success" role="status"><strong>Advised rate saved.</strong></div> : null}
+      {searchParams.fund_ok === "base" ? <div className="banner success" role="status"><strong>Base rate updated.</strong></div> : null}
       {searchParams.fund_ok === "withdrawal" ? <div className="banner success" role="status"><strong>Withdrawal recorded.</strong></div> : null}
+
+      {cards.length > 1 ? (
+        <section aria-label="Fund holdings" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+          <div style={{ display: "flex", flexWrap: "wrap", justifyContent: "space-between", alignItems: "baseline", gap: 8 }}>
+            <span className="lbl">Holdings · {cards.length}</span>
+            <span className="muted small">Mutual funds total <span className="num strong">{N(ngnTotal)}</span> · counted in Overview total holdings</span>
+          </div>
+          <nav aria-label="Select holding" style={{ display: "flex", flexWrap: "wrap", gap: 14 }}>
+            {cards.map((c) => {
+              const on = c.id === hr.id;
+              return (
+                <a key={c.id} href={`/investments/fund?h=${encodeURIComponent(c.id)}`} aria-current={on ? "page" : undefined}
+                  style={{ flex: "1 1 300px", textDecoration: "none", color: "#0E1726", background: "#FFFFFF", borderRadius: 12, padding: "16px 20px",
+                    display: "flex", flexDirection: "column", gap: 6, border: on ? "2px solid #1E3A8A" : "1px solid #E4E7EC",
+                    boxShadow: on ? "0 1px 3px rgba(14,23,38,0.10)" : "none" }}>
+                  <span style={{ display: "flex", justifyContent: "space-between", gap: 10, alignItems: "center" }}>
+                    <span style={{ fontSize: 15, fontWeight: 600 }}>{c.name}</span>
+                    <span className="num muted small">{c.rate != null ? (c.rate * 100).toFixed(2) + "% p.a." : "—"}</span>
+                  </span>
+                  <span className="muted small">{c.holder ? `Held by ${c.holder}` : ""}</span>
+                  <span className="num" style={{ fontSize: 20, fontWeight: 500 }}>{c.currency === "NGN" ? N(c.value) : `${c.currency} ${f2(c.value)}`}</span>
+                  {c.placeholder ? <span className="chip chip-warn" style={{ alignSelf: "flex-start" }}>Placeholder rate</span> : null}
+                </a>
+              );
+            })}
+          </nav>
+        </section>
+      ) : null}
 
       <section className="card hero" aria-label={`${hr.name} position`}>
         <div className="hero-main">
@@ -76,12 +129,12 @@ export default async function FundPage({ searchParams }: { searchParams: { h?: s
         <div className="hero-stats">
           <div><span className="lbl">Gain since start</span><span className={`num stat ${s.gain >= 0 ? "mv-up" : "mv-down"}`}>{s.gain >= 0 ? "+" : "−"}{N(Math.abs(s.gain))}</span>
             <span className="num stat-sub">{(s.returnPct * 100).toFixed(2)}% since {dF(holding.startDate)}</span></div>
-          <div><span className="lbl">Units held</span><span className="num stat">{s.units.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 4 })}</span>
-            <span className="num stat-sub">implied price ₦{f2(s.price)}</span></div>
+          <div><span className="lbl">Units held</span><span className="num stat">{unitsKnown ? s.units.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 4 }) : "[……]"}</span>
+            <span className="num stat-sub">{unitsKnown ? `implied price ₦${f2(s.price)}` : "unit count to confirm"}</span></div>
           <div><span className="lbl">Withdrawn</span><span className="num stat">{N(s.withdrawn)}</span>
             <span className="stat-sub">{s.withdrawals ? `${s.withdrawals} withdrawal${s.withdrawals === 1 ? "" : "s"}` : "None yet"}</span></div>
           <div><span className="lbl">Current rate</span><span className="num stat">{s.currentRate ? (s.currentRate.annualRate * 100).toFixed(2) + "% p.a." : "—"}</span>
-            <span className="stat-sub">{s.currentRate ? `since ${dF(s.currentRate.effectiveDate)}` : ""}</span></div>
+            <span className="stat-sub">{s.currentRate ? (rateRows.length === 1 && String(rateRows[0].note || "").startsWith("Placeholder") ? "placeholder · editable" : `since ${dF(s.currentRate.effectiveDate)}`) : ""}</span></div>
         </div>
       </section>
 
@@ -120,18 +173,35 @@ export default async function FundPage({ searchParams }: { searchParams: { h?: s
 
       <div className="split">
         <section className="card flush grow" id="rates" aria-labelledby="fr-h">
-          <div className="card-pad"><h2 id="fr-h">Advised rates</h2><span className="card-sub">Each rate applies from its effective date until the next one</span></div>
+          <div className="card-pad"><h2 id="fr-h">Advised rates</h2><span className="card-sub">Each rate applies from its effective date until the next one. The base rate can be edited.</span></div>
           {rateRows.map((r, i) => (
-            <div key={r.id} className="trow fund-row">
-              <span className="num muted">{dF(r.effectiveDate)}</span>
-              <span>{r.note || "Advised rate"}</span>
-              <span className="num strong">{(r.annualRate * 100).toFixed(2)}%</span>
-              <span className="r">
-                {i === 0 ? <span className="chip chip-muted">Base</span> : (
-                  <form action={removeFundRate}><input type="hidden" name="rate_id" value={r.id} />
-                    <button type="submit" className="link-btn">Remove</button></form>
-                )}
-              </span>
+            <div key={r.id}>
+              <div className="trow fund-row">
+                <span className="num muted">{dF(r.effectiveDate)}</span>
+                <span>{r.note || "Advised rate"}</span>
+                <span className="num strong">{(r.annualRate * 100).toFixed(2)}%</span>
+                <span className="r">
+                  {i === 0 ? (
+                    <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+                      {String(r.note || "").startsWith("Placeholder") ? <span className="chip chip-warn">Placeholder</span> : <span className="chip chip-muted">Base</span>}
+                      <a href={`/investments/fund${hq}&edit=base#rates`} className="link-btn" style={{ display: "inline-flex", alignItems: "center" }}>Edit</a>
+                    </span>
+                  ) : (
+                    <form action={removeFundRate}><input type="hidden" name="rate_id" value={r.id} /><input type="hidden" name="holding_id" value={hr.id} />
+                      <button type="submit" className="link-btn">Remove</button></form>
+                  )}
+                </span>
+              </div>
+              {i === 0 && editingBase ? (
+                <form action={editBaseRate} className="fund-foot">
+                  <input type="hidden" name="holding_id" value={hr.id} />
+                  <label className="field-inline"><span>Base rate % p.a. from {dF(r.effectiveDate)}</span>
+                    <input type="number" name="annual_rate" step="0.01" min="0" max="100" defaultValue={(r.annualRate * 100).toFixed(2)} required /></label>
+                  <button type="submit" className="btn-primary">Save</button>
+                  <a href={`/investments/fund${hq}#rates`} className="btn-secondary" style={{ textDecoration: "none", display: "inline-flex", alignItems: "center" }}>Cancel</a>
+                  <span className="muted small" style={{ flexBasis: "100%" }}>Re-prices the whole holding from its start date. Use “Add rate” for a change that applies from a later date.</span>
+                </form>
+              ) : null}
             </div>
           ))}
           <form action={addFundRate} className="fund-foot">
@@ -144,22 +214,25 @@ export default async function FundPage({ searchParams }: { searchParams: { h?: s
 
         <section className="card flush grow" id="withdraw" aria-labelledby="fw-h">
           <div className="card-pad"><h2 id="fw-h">Withdrawals</h2><span className="card-sub">Redeem units at the implied price on the withdrawal date</span></div>
-          {wdRows.length === 0 ? <div className="trow"><span className="muted">No withdrawals since {dF(holding.startDate)}.</span></div> : null}
+          {!unitsKnown ? (
+            <div className="trow"><span>Withdrawals are made by units, and the unit holding for this fund is [……]. This opens once the unit count (or the unit price at start) is confirmed.</span></div>
+          ) : null}
+          {unitsKnown && wdRows.length === 0 ? <div className="trow"><span className="muted">No withdrawals since {dF(holding.startDate)}.</span></div> : null}
           {wdRows.map((w) => (
             <div key={w.id} className="trow fund-row">
               <span className="num muted">{dF(w.date)}</span>
               <span className="num">{w.units.toLocaleString("en-US", { maximumFractionDigits: 4 })} units @ ₦{f2(priceAt(holding, rates, w.date))}{w.note ? <span className="muted small"> · {w.note}</span> : null}</span>
               <span className="num strong mv-down">−{N(w.units * priceAt(holding, rates, w.date))}</span>
-              <span className="r"><form action={removeFundWithdrawal}><input type="hidden" name="withdrawal_id" value={w.id} />
+              <span className="r"><form action={removeFundWithdrawal}><input type="hidden" name="withdrawal_id" value={w.id} /><input type="hidden" name="holding_id" value={hr.id} />
                 <button type="submit" className="link-btn">Remove</button></form></span>
             </div>
           ))}
-          <div className="fund-foot">
+          {unitsKnown ? <div className="fund-foot">
             <WithdrawForm holdingId={hr.id} holding={holding} rates={rates} withdrawals={wds} today={today} action={addFundWithdrawal} />
-          </div>
+          </div> : null}
         </section>
       </div>
-      <p className="muted small">Value grows at (1 + rate)<sup>days ÷ 365</sup> from {dF(holding.startDate)} (₦{f2(holding.startValue)}, {holding.startUnits.toLocaleString("en-US")} units). Withdrawal amounts are recalculated if an earlier advised rate is changed.</p>
+      <p className="muted small">Value grows at (1 + rate)<sup>days ÷ 365</sup> from {dF(holding.startDate)} (₦{f2(holding.startValue)}{unitsKnown ? `, ${holding.startUnits.toLocaleString("en-US")} units` : "; unit count to confirm"}). Withdrawal amounts are recalculated if an earlier advised rate is changed.</p>
     </div>
   );
 }
