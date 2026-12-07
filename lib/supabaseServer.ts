@@ -21,5 +21,11 @@ export function supabaseServer() {
       "Missing SUPABASE_URL or SUPABASE_SERVICE_ROLE_KEY. Set both in Vercel → Settings → Environment Variables, then redeploy.",
     );
   }
-  return createClient(url, key, { auth: { persistSession: false } });
+  // cache: "no-store" — Next.js 14 otherwise keeps Supabase responses in its Data Cache
+  // (which survives redeploys), so rows added or edited outside the app (e.g. via the
+  // SQL Editor) would not appear. Every query now reads the database live.
+  return createClient(url, key, {
+    auth: { persistSession: false },
+    global: { fetch: (input: RequestInfo | URL, init?: RequestInit) => fetch(input, { ...init, cache: "no-store" }) },
+  });
 }
