@@ -25,6 +25,8 @@ export default async function FundPage({ searchParams }: { searchParams: { h?: s
     );
   }
   const holdings = (holdingsRaw || []) as any[];
+  // Build stamp: which Supabase project this deployment reads (project ref only — not a secret).
+  const dbRef = (() => { try { return new URL(process.env.SUPABASE_URL || "").hostname.split(".")[0] || "unknown"; } catch { return "unknown"; } })();
   if (!holdings.length) return <div className="banner"><strong>No mutual fund holdings yet.</strong><div className="banner-hint">Run <code>schema_mutual_fund.sql</code> to seed Coral Income Fund.</div></div>;
   const hr = holdings.find((x) => x.id === searchParams.h) || holdings[0];
 
@@ -50,7 +52,7 @@ export default async function FundPage({ searchParams }: { searchParams: { h?: s
 
   // ---- holding selector: value today for every holding ----
   let cards: { id: string; name: string; holder: string | null; value: number; rate: number | null; placeholder: boolean; currency: string }[] = [];
-  if (holdings.length > 1) {
+  if (holdings.length >= 1) {
     const ids = holdings.map((x) => x.id);
     const [{ data: allR }, { data: allW }] = await Promise.all([
       sb.from("fund_rates").select("holding_id, effective_date, annual_rate, note").in("holding_id", ids),
@@ -92,7 +94,7 @@ export default async function FundPage({ searchParams }: { searchParams: { h?: s
       {searchParams.fund_ok === "base" ? <div className="banner success" role="status"><strong>Base rate updated.</strong></div> : null}
       {searchParams.fund_ok === "withdrawal" ? <div className="banner success" role="status"><strong>Withdrawal recorded.</strong></div> : null}
 
-      {cards.length > 1 ? (
+      {cards.length >= 1 ? (
         <section aria-label="Fund holdings" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
           <div style={{ display: "flex", flexWrap: "wrap", justifyContent: "space-between", alignItems: "baseline", gap: 8 }}>
             <span className="lbl">Holdings · {cards.length}</span>
@@ -233,6 +235,9 @@ export default async function FundPage({ searchParams }: { searchParams: { h?: s
         </section>
       </div>
       <p className="muted small">Value grows at (1 + rate)<sup>days ÷ 365</sup> from {dF(holding.startDate)} (₦{f2(holding.startValue)}{unitsKnown ? `, ${holding.startUnits.toLocaleString("en-US")} units` : "; unit count to confirm"}). Withdrawal amounts are recalculated if an earlier advised rate is changed.</p>
+      <p className="muted small" style={{ fontFamily: "'IBM Plex Mono', ui-monospace, monospace" }}>
+        Build fund-v2 (7 Dec 2026) · {holdings.length} holding{holdings.length === 1 ? "" : "s"} loaded from database {dbRef}
+      </p>
     </div>
   );
 }
